@@ -24,6 +24,7 @@ from matplotlib.colors import Normalize
 from matplotlib.colors import Colormap
 from matplotlib import pyplot as plt
 from matplotlib.lines import Line2D
+from matplotlib.markers import MarkerStyle
 from matplotlib.text import Text
 from matplotlib.path import Path
 from matplotlib.axes import Axes
@@ -903,6 +904,53 @@ def _envelope_indices(x, y, starts, valid, include_x=False):
     return np.unique(np.concatenate(selected))
 
 
+def _line_marker_pixel(artist, dpi, max_pixel):
+    """Spacing that keeps drawn markers overlapping, or None when no markers are drawn."""
+    marker = artist.get_marker()
+    if marker is None or marker in ("", " ", "None", "none"):
+        return None
+    try:
+        style = marker if isinstance(marker, MarkerStyle) else MarkerStyle(marker)
+        extents = style.get_path().transformed(style.get_transform()).get_extents()
+    except (ValueError, TypeError):
+        return None
+    diameter = min(extents.width, extents.height) * artist.get_markersize() * dpi / 72
+    # Markers must overlap, not merely touch, or the point-line still reads as dotted.
+    return min(max_pixel, max(1.0, diameter / 2)) if np.isfinite(diameter) else None
+
+
+def _densify_marker_gaps(x, y, selected, tx, ty, pixel, scale):
+    """Bound the screen distance between consecutive rendered points.
+
+    Pixel buckets are spaced on the x projection, so a steep or equal-aspect view keeps
+    only a run's extremes and its markers drift apart; split every such gap by Euclidean
+    distance, inserting real samples so a point-line never reads as dotted.
+    """
+    if len(selected) < 2:
+        return selected
+    # tx/ty are scale transforms only; `scale` converts them into display pixels.
+    sx = tx.transform(x[selected]) * scale[0]
+    sy = ty.transform(y[selected]) * scale[1]
+    spans = np.diff(selected)
+    chords = np.hypot(np.diff(sx), np.diff(sy))
+    # ceil, not floor: floor leaves unsplit gaps of up to twice the spacing, which is
+    # exactly the dotted look this pass exists to remove.
+    counts = np.ceil(chords / pixel)
+    # A NaN break inside a gap must not be bridged, and interpolated indices must exist.
+    counts = np.minimum(np.where(np.isfinite(counts), counts, 1.0), spans).astype(np.intp)
+    np.maximum(counts, 1, out=counts)
+    total = int(counts.sum())
+    if total == len(selected) - 1:
+        return selected
+    segment = np.repeat(np.arange(len(counts), dtype=np.intp), counts)
+    step = np.arange(total, dtype=np.intp) - np.repeat(
+        np.concatenate(([0], np.cumsum(counts)[:-1])), counts
+    )
+    filled = (np.repeat(selected[:-1], counts)
+              + np.repeat(spans, counts) * step / np.repeat(counts, counts))
+    return np.unique(np.concatenate((np.round(filled).astype(np.intp), selected[-1:])))
+
+
 def _scatter_cell_indices(screen_x, screen_y, color, pixel):
     columns = int(np.floor(screen_x.max() / pixel)) + 1
     cells = (np.floor(screen_y / pixel).astype(np.int64) * columns
@@ -963,7 +1011,14 @@ def _update_compress_data(
         max_pixel = data["max_compress_pixel"]
         is_line = isinstance(artist, Line2D)
         scatter_pixel = None
-        if not is_line:
+        marker_pixel = None
+        if is_line:
+            spec = (artist.get_marker(), artist.get_markersize(), ax.figure.dpi, max_pixel)
+            cached_marker = data.get("line_marker")
+            if cached_marker is None or cached_marker[0] != spec:
+                data["line_marker"] = (spec, _line_marker_pixel(artist, ax.figure.dpi, max_pixel))
+            marker_pixel = data["line_marker"][1]
+        else:
             marker_path = artist.get_paths()[0]
             cached_marker = data.get("scatter_marker")
             if cached_marker is None or cached_marker[0] is not marker_path:
@@ -973,7 +1028,8 @@ def _update_compress_data(
             diameter = data["scatter_marker"][1] * marker_size * ax.figure.dpi / 72
             scatter_pixel = min(max_pixel, max(1.0, diameter / 3))
         key = (str(tx), str(ty), width, height, time_limits, max_pixel, scatter_pixel,
-               uncompress_data_length, max_draw_data_length, zoom_in_factor, zoom_out_factor)
+               marker_pixel, uncompress_data_length, max_draw_data_length,
+               zoom_in_factor, zoom_out_factor)
         last = data["compress_param"]
         if not full_load and last is not None and key == last["key"]:
             old_dx, old_dy = last["span"]
@@ -1048,6 +1104,11 @@ def _update_compress_data(
                 block = max(1, int(np.ceil(len(x) / bins)))
                 starts = np.arange(0, len(x), block)
             selected = _envelope_indices(x, y, starts, valid, include_x=not order)
+            if marker_pixel:
+                selected = _densify_marker_gaps(
+                    x, y, selected, tx, ty, max(pixel, marker_pixel),
+                    (width / dx, height / dy),
+                )
         elif compress:
             pixel = scatter_pixel
             screen_x = (tx.transform(x) - bounds[0]) / dx * width

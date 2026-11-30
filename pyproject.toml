@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "yxsplot"
-version = "0.2.0"
+version = "0.2.1"
 description = "Smooth and interactive 2D plotting for large-scale datasets."
 readme = "README.md"
 license = "MIT"
@@ -25,7 +25,7 @@ classifiers = [
 ]
 dependencies = [
     "numpy>=1.26.4",
-    "matplotlib>=3.8.0",
+    "matplotlib>=3.8.0,<=3.10.8",
     "mplcursors>=0.5.3,<=0.7.1",
 ]
 
